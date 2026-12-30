@@ -64,17 +64,24 @@ function memberLines(node: t.StructDefinition | t.EnumDefinition, lines: string[
     })
     emitBefore(node.loc.end.index)
 
-    // 末项分隔符到右花括号之间的注释可能完全不在 AST 中。仅补读尚未输出的尾段。
-    const last = members[members.length - 1]
-    if (source && last) {
-        let end = last.loc.end
-        if (last.annotations && last.annotations.loc.end.index > end.index) end = last.annotations.loc.end
+    // 末项分隔符到右花括号之间的注释可能完全不在 AST 中。空块从左花括号后开始恢复。
+    if (source) {
+        const last = members[members.length - 1]
+        let end = last ? last.loc.end : node.name.loc.end
+        if (last?.annotations && last.annotations.loc.end.index > end.index) end = last.annotations.loc.end
         const tailComment = comments[comments.length - 1]
         if (tailComment && tailComment.loc.end.index > end.index) end = tailComment.loc.end
-        const tail = source.slice(end.index, node.loc.end.index - 1).replace(/^[ \t]*[,;]/, "")
-        tail.split(/\r?\n/).forEach((line, i) => {
-            if (line.trim()) addComment(end.line + i, line.trim())
-        })
+
+        const tail = source.slice(end.index, node.loc.end.index - 1)
+        // 按完整注释取原文，块注释内的空行、缩进和花括号均不是分隔符。
+        const tokens = tail.match(/\/\*[\s\S]*?\*\/|(?:\/\/|#)[^\r\n]*|\{|\n/g) || []
+        let inBody = !!last
+        let line = end.line
+        for (const token of tokens) {
+            if (token === "{") inBody = true
+            else if (inBody && token !== "\n") addComment(line, token.trim())
+            line += (token.match(/\n/g) || []).length
+        }
     }
     return result
 }

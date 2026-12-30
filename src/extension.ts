@@ -30,19 +30,28 @@ export function activate(context: vscode.ExtensionContext) {
 		}
 		console.log(thriftFilePath)
 		// 读取文件内容
-		const thriftFileContent = fs.readFileSync(thriftFilePath, 'utf8');
-		let thriftContentArr: string = thriftFileContent.split("\n")
+		const thriftFileContent: string = fs.readFileSync(thriftFilePath, 'utf8');
 		let contentArr: string[] = new Array()
 		// 解析thrift 语法
 		const document = t.parse(thriftFileContent);
 		// 解析器会把块内末尾注释挂到下一条声明。按原文顺序去重，不改变块的输出顺序。
 		const statements = document.body.slice().sort((a, b) => a.loc.start.index - b.loc.start.index)
+		const originals = new Map<t.ThriftStatement, string>()
+		let consumed = 0
 		statements.forEach((item, i) => {
-			const prev = statements[i - 1]
-			if ((prev?.type === t.SyntaxType.StructDefinition && prev.fields.length) ||
-				(prev?.type === t.SyntaxType.EnumDefinition && prev.members.length)) {
-				item.comments = item.comments.filter(c => c.loc.start.index >= prev.loc.end.index)
-			}
+			item.comments = item.comments.filter(c => c.loc.start.index >= consumed)
+			consumed = item.loc.end.index
+			if (item.type === t.SyntaxType.StructDefinition || item.type === t.SyntaxType.EnumDefinition ||
+				item.type === t.SyntaxType.NamespaceDefinition || item.type === t.SyntaxType.IncludeDefinition ||
+				item.type === t.SyntaxType.ServiceDefinition) return
+
+			// 原样输出的声明可能与别的声明同行。loc 不含注解、分隔符和行尾注释。
+			const start = Math.min(item.loc.start.index, ...item.comments.map(c => c.loc.start.index))
+			if ('annotations' in item && item.annotations) consumed = item.annotations.loc.end.index
+			const gap = thriftFileContent.slice(consumed, statements[i + 1]?.loc.start.index)
+			const suffix = /^(?:\s*[,;]|[ \t]*(?:\/\*[\s\S]*?\*\/|(?:\/\/|#)[^\r\n]*))*/
+			consumed += suffix.exec(gap)![0].length
+			originals.set(item, thriftFileContent.slice(start, consumed).trim())
 		})
 		console.log(document)
 		let contentData = new handler.ContentData()
@@ -74,13 +83,8 @@ export function activate(context: vscode.ExtensionContext) {
 					contentData.Structs.push(nodeDataS)
 					break;
 				default:
-					let others = new Array()
-					for (let index = item.loc.start.line; index <= item.loc.end.line + 1; index++) {
-						others.push(thriftContentArr[index - 1])
-					}
-					others.push("")
 					let nodeDataO = new handler.NodeData()
-					nodeDataO.ContentArr = others
+					nodeDataO.ContentArr = [originals.get(item)!, ""]
 					contentData.Others.push(nodeDataO)
 			}
 		})

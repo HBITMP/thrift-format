@@ -104,3 +104,135 @@ test('ordinary unannotated fields retain their exact existing column alignment',
     assert.equal(output, 'struct Data {\n    1: i32      id      ;\n    2: string   label   ;\n}\n');
     assert.equal(format(output), output);
 });
+
+// Exercise the registered command, including its file read, dispatch and final join.
+// Only the VS Code editor boundary is substituted; each test gets its own module.
+function editorFormatter(t) {
+    const Module = require('node:module');
+    const os = require('node:os');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thrift-editor-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const document = { fileName: path.join(dir, 'input.thrift') };
+    let command, output;
+    const host = {
+        commands: {
+            registerCommand(name, callback) {
+                assert.equal(name, 'ThriftFormat.helloWorld');
+                command = callback;
+                return { dispose() {} };
+            },
+        },
+        window: { activeTextEditor: {
+            document,
+            edit(apply) { apply({ replace(_range, text) { output = text; } }); },
+        } },
+        Position: class {},
+        Range: class {},
+    };
+    const filename = path.resolve(__dirname, '../src/extension.ts');
+    const extension = new Module(filename, module);
+    extension.filename = filename;
+    extension.paths = [path.join(root, 'node_modules'), ...module.paths];
+    const realRequire = extension.require.bind(extension);
+    extension.require = id => id === 'vscode' ? host : realRequire(id);
+    const previous = require.extensions['.ts'];
+    try {
+        require.extensions['.ts'] = (mod, file) => {
+            const { outputText } = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+                fileName: file,
+                compilerOptions: {
+                    module: ts.ModuleKind.CommonJS,
+                    target: ts.ScriptTarget.ES2019,
+                    esModuleInterop: true,
+                },
+            });
+            mod._compile(outputText, file);
+        };
+        require.extensions['.ts'](extension, filename);
+    } finally {
+        if (previous) require.extensions['.ts'] = previous;
+        else delete require.extensions['.ts'];
+    }
+    extension.exports.activate({ subscriptions: [] });
+    return source => {
+        fs.writeFileSync(document.fileName, source, 'utf8');
+        document.lineCount = source.split('\n').length;
+        output = undefined;
+        command();
+        assert.equal(typeof output, 'string');
+        return output;
+    };
+}
+
+function assertStable(render, first) {
+    const second = render(first);
+    assert.equal(second, first);
+    assert.equal(render(second), first);
+}
+
+test('command: a raw const never copies the neighboring struct or its tail', t => {
+    const render = editorFormatter(t);
+    const a = 'struct A { 1: i32 id; /* tail */ }';
+    const b = 'struct B { 1: string label; }';
+    for (const [source, hasB, constant] of [
+        [`${a} const i32 N = 1`, false, 'const i32 N = 1'],
+        [`${a}\nconst i32 N = 1\n${b}`, true, 'const i32 N = 1'],
+        [`${a} const i32 N = 1; ${b}`, true, 'const i32 N = 1;'],
+    ]) {
+        const first = render(source);
+        assert.equal(first.split('/* tail */').length - 1, 1);
+        assert.deepEqual(first.split('\n').filter(Boolean), [
+            'struct A {', '    1: i32   id   ; /* tail */', '}',
+            ...(hasB ? ['struct B {', '    1: string   label   ;', '}'] : []),
+            constant,
+        ]);
+        assertStable(render, first);
+    }
+});
+
+test('command: keep the raw declaration’s docs, annotation, separator and inline comment', t => {
+    const render = editorFormatter(t);
+    const first = render('struct A { 1: i32 id; /* tail */ }\n// about N\n' +
+        'const i32 N = 1 (tag = "a;b"); // N tail\n// about B\nstruct B { 1: string label; }');
+    assert.deepEqual(first.split('\n').filter(Boolean), [
+        'struct A {', '    1: i32   id   ; /* tail */', '}',
+        '// about B', 'struct B {', '    1: string   label   ;', '}',
+        '// about N', 'const i32 N = 1 (tag = "a;b"); // N tail',
+    ]);
+    assertStable(render, first);
+});
+
+test('a block comment keeps its blank line and indentation after inserting the field separator', () => {
+    const block = '/* first\n\n        second */';
+    const first = format(`struct Notes {\n    1: i64 id ${block}\n}`);
+    assert.equal(first, `struct Notes {\n    1: i64   id   ; ${block}\n}\n`);
+    assertStable(format, first);
+});
+
+test('command: comments stay inside empty structs and enums, including at EOF', t => {
+    const render = editorFormatter(t);
+    for (const [block, next] of [
+        ['struct Empty {\n    // keep me\n}', '// doc B\nstruct B { 1: i32 id; }'],
+        ['enum Blank {\n    // enum note\n}', '// about N\nconst i32 N = 1;'],
+    ]) {
+        const comment = block.split('\n')[1].trim();
+        const first = render(`${block}\n${next}`);
+        assert.equal(first.split(comment).length - 1, 1);
+        assert.equal(first.split(block).length - 1, 1);
+        assert.equal(first.split(next.split('\n')[0]).length - 1, 1);
+        assertStable(render, first);
+        const alone = render(block);
+        assert.equal(alone.trim(), block);
+        assertStable(render, alone);
+    }
+});
+
+test('command: the next struct keeps its own leading comment but not the previous tail', t => {
+    const render = editorFormatter(t);
+    const first = render('struct A {\n 1: i32 id; // A尾注\n}\n// 属于B的说明\nstruct B { 1: string label; }');
+    assert.deepEqual(first.split('\n').filter(Boolean), [
+        'struct A {', '    1: i32   id   ; // A尾注', '}',
+        '// 属于B的说明', 'struct B {', '    1: string   label   ;', '}',
+    ]);
+    assertStable(render, first);
+});
