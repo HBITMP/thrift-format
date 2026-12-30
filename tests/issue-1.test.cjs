@@ -236,3 +236,43 @@ test('command: the next struct keeps its own leading comment but not the previou
     ]);
     assertStable(render, first);
 });
+
+test('command: the final const retains a standalone EOF comment', t => {
+    const render = editorFormatter(t);
+    const source = 'const i32 N = 1;\n// keep this note';
+    const first = render(source);
+    assert.equal(first.trim(), source);
+    assertStable(render, first);
+});
+
+test('command: preserve multiple EOF comments and intervening blank lines exactly once', t => {
+    const render = editorFormatter(t);
+    const source = 'const i32 N = 1; // inline\n\n// keep this note\n\n/* last\n    line */';
+    const first = render(source + '\n');
+    assert.equal(first.trim(), source);
+    assertStable(render, first);
+});
+
+test('command: the last method keeps its tail inside the service, not on the next struct', t => {
+    const render = editorFormatter(t);
+    const first = render('service S {\n    void ping(); // keep service note\n}\nstruct B {\n    1: i32 id;\n}');
+    assert.equal(first.split('// keep service note').length - 1, 1);
+    assert.deepEqual(first.split('\n').filter(Boolean), [
+        'struct B {', '    1: i32   id   ;', '}',
+        'service S {', '    void ping(); // keep service note', '}',
+    ]);
+    assertStable(render, first);
+});
+
+test('command: preserve both method tails and the next declaration’s own comment', t => {
+    const render = editorFormatter(t);
+    const block = '/* last\n\n        line */';
+    const first = render(`service S {\n    void ping(); // first\n    void pong(); ${block}\n}\n` +
+        '// doc B\nstruct B { 1: i32 id; }');
+    assert.equal(first.split(block).length - 1, 1);
+    assert.deepEqual(first.split('\n').filter(Boolean), [
+        '// doc B', 'struct B {', '    1: i32   id   ;', '}',
+        'service S {', '    void ping(); // first', '    void pong(); /* last', '        line */', '}',
+    ]);
+    assertStable(render, first);
+});

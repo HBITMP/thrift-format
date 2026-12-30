@@ -34,59 +34,47 @@ export function activate(context: vscode.ExtensionContext) {
 		let contentArr: string[] = new Array()
 		// 解析thrift 语法
 		const document = t.parse(thriftFileContent);
-		// 解析器会把块内末尾注释挂到下一条声明。按原文顺序去重，不改变块的输出顺序。
+		// 解析器可能把块内尾注挂到下一声明。按源码顺序格式化，只排除已输出的注释。
 		const statements = document.body.slice().sort((a, b) => a.loc.start.index - b.loc.start.index)
-		const originals = new Map<t.ThriftStatement, string>()
-		let consumed = 0
+		const emitted = new Set<number>()
+		const rendered = new Map<t.ThriftStatement, { group: handler.NodeData[], node: handler.NodeData }>()
+		const contentData = new handler.ContentData()
 		statements.forEach((item, i) => {
-			item.comments = item.comments.filter(c => c.loc.start.index >= consumed)
-			consumed = item.loc.end.index
-			if (item.type === t.SyntaxType.StructDefinition || item.type === t.SyntaxType.EnumDefinition ||
-				item.type === t.SyntaxType.NamespaceDefinition || item.type === t.SyntaxType.IncludeDefinition ||
-				item.type === t.SyntaxType.ServiceDefinition) return
-
-			// 原样输出的声明可能与别的声明同行。loc 不含注解、分隔符和行尾注释。
-			const start = Math.min(item.loc.start.index, ...item.comments.map(c => c.loc.start.index))
-			if ('annotations' in item && item.annotations) consumed = item.annotations.loc.end.index
-			const gap = thriftFileContent.slice(consumed, statements[i + 1]?.loc.start.index)
-			const suffix = /^(?:\s*[,;]|[ \t]*(?:\/\*[\s\S]*?\*\/|(?:\/\/|#)[^\r\n]*))*/
-			consumed += suffix.exec(gap)![0].length
-			originals.set(item, thriftFileContent.slice(start, consumed).trim())
-		})
-		console.log(document)
-		let contentData = new handler.ContentData()
-		document.body.forEach(item => {
+			item.comments = item.comments.filter(c => !emitted.has(c.loc.start.index))
+			const node = new handler.NodeData()
+			let group: handler.NodeData[]
 			switch (item.type) {
 				case t.SyntaxType.StructDefinition:
-					let nodeData = new handler.NodeData()
-					nodeData.ContentArr = handler.StructHandler(item, thriftFileContent)
-					contentData.Structs.push(nodeData)
+					node.ContentArr = handler.StructHandler(item, thriftFileContent, emitted)
+					group = contentData.Structs
 					break;
 				case t.SyntaxType.NamespaceDefinition:
-					let nodeDatan = new handler.NodeData()
-					nodeDatan.ContentArr = handler.namespaceHandler(item)
-					contentData.NameSpaces.push(nodeDatan)
+					node.ContentArr = handler.namespaceHandler(item)
+					group = contentData.NameSpaces
 					break
 				case t.SyntaxType.EnumDefinition:
-					let nodeDatae = new handler.NodeData()
-					nodeDatae.ContentArr = handler.enumHandler(item, thriftFileContent)
-					contentData.Enums.push(nodeDatae)
+					node.ContentArr = handler.enumHandler(item, thriftFileContent, emitted)
+					group = contentData.Enums
 					break;
 				case t.SyntaxType.IncludeDefinition:
-					let nodeDataI = new handler.NodeData()
-					nodeDataI.ContentArr = handler.includeHandler(item)
-					contentData.Includes.push(nodeDataI)
+					node.ContentArr = handler.includeHandler(item)
+					group = contentData.Includes
 					break
 				case t.SyntaxType.ServiceDefinition:
-					let nodeDataS = new handler.NodeData()
-					nodeDataS.ContentArr = handler.ServiceHandler(item)
-					contentData.Structs.push(nodeDataS)
+					node.ContentArr = handler.ServiceHandler(item, thriftFileContent, emitted)
+					group = contentData.Structs
 					break;
 				default:
-					let nodeDataO = new handler.NodeData()
-					nodeDataO.ContentArr = [originals.get(item)!, ""]
-					contentData.Others.push(nodeDataO)
+					node.ContentArr = originalLines(item, statements[i + 1], thriftFileContent, emitted)
+					group = contentData.Others
 			}
+			rendered.set(item, { group, node })
+		})
+		console.log(document)
+		// 仍按解析器原有的声明顺序分组、拼接。
+		document.body.forEach(item => {
+			const { group, node } = rendered.get(item)!
+			group.push(node)
 		})
 		contentArr = concatAllData(contentData)
 		console.log(contentArr)
@@ -95,6 +83,29 @@ export function activate(context: vscode.ExtensionContext) {
 	});
 
 	context.subscriptions.push(disposable);
+}
+
+function originalLines(item: t.ThriftStatement, next: t.ThriftStatement | undefined,
+	source: string, emitted: Set<number>): string[] {
+	// 保留前置注释及其间的空白，但不能从错挂的注释跨过上一声明的右花括号。
+	const start = item.loc.start.index
+	const docs = item.comments.filter(c => c.loc.start.index < start)
+		.map(({ loc }, i, comments) => {
+			const gap = source.slice(loc.end.index, comments[i + 1]?.loc.start.index ?? start)
+			return source.slice(loc.start.index, loc.end.index) + (gap.trim() ? "\n" : gap)
+		}).join("")
+	// 最后一条原文声明一直保留到 EOF，独立注释没有后续 AST 节点可挂载。
+	let end = source.length
+	if (next) {
+		const bodyEnd = 'annotations' in item && item.annotations ? item.annotations.loc.end.index : item.loc.end.index
+		const gap = source.slice(bodyEnd, next.loc.start.index)
+		const suffix = /^(?:\s*[,;]|[ \t]*(?:\/\*[\s\S]*?\*\/|(?:\/\/|#)[^\r\n]*))*/
+		end = bodyEnd + suffix.exec(gap)![0].length
+		for (const { loc } of next.comments) {
+			if (loc.start.index >= start && loc.start.index < end) emitted.add(loc.start.index)
+		}
+	}
+	return [docs + source.slice(start, end).trim(), ""]
 }
 
 function concatAllData(data: handler.ContentData): string[] {

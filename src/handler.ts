@@ -34,16 +34,19 @@ export function includeHandler(ns: t.IncludeDefinition): string[] {
 }
 
 // 分隔符后的注释可能挂在下一个成员上，按源码位置而不是 comments 的宿主输出。
-function memberLines(node: t.StructDefinition | t.EnumDefinition, lines: string[], source?: string): string[] {
-    const members = node.type === t.SyntaxType.StructDefinition ? node.fields : node.members
+function memberLines(node: t.StructDefinition | t.EnumDefinition | t.ServiceDefinition,
+    lines: string[], source?: string, emitted?: Set<number>): string[] {
+    const members = 'fields' in node ? node.fields : 'members' in node ? node.members : node.functions
     const result: string[] = []
     let lastLine = 0
-    function addComment(line: number, text: string) {
+    let lastMember = -1
+    function addComment(index: number, line: number, text: string) {
         if (line === lastLine) {
-            result[result.length - 1] = result[result.length - 1].replace(/\s+$/, "") + " " + text
+            result[lastMember] = result[lastMember].replace(/\s+$/, "") + " " + text
         } else {
             result.push("    " + text)
         }
+        emitted?.add(index)
     }
 
     const comments: t.Comment[] = []
@@ -54,12 +57,13 @@ function memberLines(node: t.StructDefinition | t.EnumDefinition, lines: string[
         while (next < comments.length && comments[next].loc.start.index < index) {
             const { loc, value } = comments[next++]
             const text = source ? source.slice(loc.start.index, loc.end.index).trim() : "// " + value
-            addComment(loc.start.line, text)
+            addComment(loc.start.index, loc.start.line, text)
         }
     }
     members.forEach((member, i) => {
         emitBefore(member.loc.start.index)
-        result.push(lines[i])
+        lastMember = result.push(lines[i]) - 1
+        if (node.type === t.SyntaxType.ServiceDefinition) result.push("")
         lastLine = member.loc.end.line
     })
     emitBefore(node.loc.end.index)
@@ -74,19 +78,21 @@ function memberLines(node: t.StructDefinition | t.EnumDefinition, lines: string[
 
         const tail = source.slice(end.index, node.loc.end.index - 1)
         // 按完整注释取原文，块注释内的空行、缩进和花括号均不是分隔符。
-        const tokens = tail.match(/\/\*[\s\S]*?\*\/|(?:\/\/|#)[^\r\n]*|\{|\n/g) || []
+        const tokens = /\/\*[\s\S]*?\*\/|(?:\/\/|#)[^\r\n]*|\{|\n/g
         let inBody = !!last
         let line = end.line
-        for (const token of tokens) {
+        let match: RegExpExecArray | null
+        while ((match = tokens.exec(tail)) !== null) {
+            const token = match[0]
             if (token === "{") inBody = true
-            else if (inBody && token !== "\n") addComment(line, token.trim())
+            else if (inBody && token !== "\n") addComment(end.index + match.index, line, token.trim())
             line += (token.match(/\n/g) || []).length
         }
     }
     return result
 }
 
-export function enumHandler(en: t.EnumDefinition, source?: string): string[] {
+export function enumHandler(en: t.EnumDefinition, source?: string, emitted?: Set<number>): string[] {
     let enArr: string[] = new Array()
     // 评论处理
     en.comments.forEach(item => enArr.push("// " + item.value))
@@ -112,7 +118,7 @@ export function enumHandler(en: t.EnumDefinition, source?: string): string[] {
         const value = utils.strFill(item.initializer.value.value, lenObj.valueLen)
         return "    " + memberName + " = " + value + " "
     })
-    enArr.push(...memberLines(en, lines, source))
+    enArr.push(...memberLines(en, lines, source, emitted))
     enArr.push("}")
 
     return enArr
@@ -120,7 +126,7 @@ export function enumHandler(en: t.EnumDefinition, source?: string): string[] {
 
 
 // 单个结构体处理
-export function StructHandler(thriftStruct: t.StructDefinition, source?: string): string[] {
+export function StructHandler(thriftStruct: t.StructDefinition, source?: string, emitted?: Set<number>): string[] {
     let contentArr: string[] = new Array()
     //  1: required i64 submit_id,  // 提交id
     //  1  2        3   4           5
@@ -186,7 +192,7 @@ export function StructHandler(thriftStruct: t.StructDefinition, source?: string)
         }
         return fieldValue.numberValue + fieldValue.optionValue + fieldValue.typeValue + fieldValue.namevalue + ";"
     })
-    contentArr.push(...memberLines(thriftStruct, lines, source))
+    contentArr.push(...memberLines(thriftStruct, lines, source, emitted))
     contentArr.push("}")
     contentArr.push("")
     return contentArr
@@ -210,32 +216,22 @@ function typeHandler(typeStruct: t.FunctionType): string {
     }
 }
 
-export function ServiceHandler(serviceStruct: t.ServiceDefinition): string[] {
-    let contentArr: string[] = new Array()
-    // 注释处理
-    if (serviceStruct.comments.length > 0) {
-        serviceStruct.comments.forEach(item => {
-            contentArr.push("// " + item.value)
-        })
-    }
+export function ServiceHandler(serviceStruct: t.ServiceDefinition, source?: string, emitted?: Set<number>): string[] {
+    const contentArr = serviceStruct.comments.map(item => "// " + item.value)
     contentArr.push("service " + serviceStruct.name.value + " {")
-    if (serviceStruct.functions.length > 0) {
-        serviceStruct.functions.forEach(item => {
-            contentArr = contentArr.concat(FunctionHandler(item))
-        })
-    }
+    // 只生成方法签名，方法注释与块内尾注由 memberLines 统一归位。
+    const lines = serviceStruct.functions.map(functionLine)
+    contentArr.push(...memberLines(serviceStruct, lines, source, emitted))
     contentArr.push("}")
     return contentArr
 }
 
 export function FunctionHandler(funStruct: t.FunctionDefinition): string[] {
-    let contentArr: string[] = new Array()
-    // 注释处理
-    if (funStruct.comments.length > 0) {
-        funStruct.comments.forEach(item => {
-            contentArr.push("    // " + item.value)
-        })
-    }
+    const comments = funStruct.comments.map(item => "    // " + item.value)
+    return [...comments, functionLine(funStruct), ""]
+}
+
+function functionLine(funStruct: t.FunctionDefinition): string {
     let funStr = "    " + typeHandler(funStruct.returnType) + " " + funStruct.name.value + "("
     if (funStruct.fields.length > 0) {
         let flag: boolean = false
@@ -249,8 +245,5 @@ export function FunctionHandler(funStruct: t.FunctionDefinition): string[] {
             funStr = funStr.substring(0, funStr.length - 1)
         }
     }
-    funStr += ");"
-    contentArr.push(funStr)
-    contentArr.push("")
-    return contentArr
+    return funStr + ");"
 }
