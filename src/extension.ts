@@ -35,13 +35,22 @@ export function activate(context: vscode.ExtensionContext) {
 		let contentArr: string[] = new Array()
 		// 解析thrift 语法
 		const document = t.parse(thriftFileContent);
+		// 解析器会把块内末尾注释挂到下一条声明。按原文顺序去重，不改变块的输出顺序。
+		const statements = document.body.slice().sort((a, b) => a.loc.start.index - b.loc.start.index)
+		statements.forEach((item, i) => {
+			const prev = statements[i - 1]
+			if ((prev?.type === t.SyntaxType.StructDefinition && prev.fields.length) ||
+				(prev?.type === t.SyntaxType.EnumDefinition && prev.members.length)) {
+				item.comments = item.comments.filter(c => c.loc.start.index >= prev.loc.end.index)
+			}
+		})
 		console.log(document)
 		let contentData = new handler.ContentData()
 		document.body.forEach(item => {
 			switch (item.type) {
 				case t.SyntaxType.StructDefinition:
 					let nodeData = new handler.NodeData()
-					nodeData.ContentArr = handler.StructHandler(item)
+					nodeData.ContentArr = handler.StructHandler(item, thriftFileContent)
 					contentData.Structs.push(nodeData)
 					break;
 				case t.SyntaxType.NamespaceDefinition:
@@ -51,7 +60,7 @@ export function activate(context: vscode.ExtensionContext) {
 					break
 				case t.SyntaxType.EnumDefinition:
 					let nodeDatae = new handler.NodeData()
-					nodeDatae.ContentArr = handler.enumHandler(item)
+					nodeDatae.ContentArr = handler.enumHandler(item, thriftFileContent)
 					contentData.Enums.push(nodeDatae)
 					break;
 				case t.SyntaxType.IncludeDefinition:

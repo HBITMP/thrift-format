@@ -33,7 +33,53 @@ export function includeHandler(ns: t.IncludeDefinition): string[] {
     return inArr
 }
 
-export function enumHandler(en: t.EnumDefinition): string[] {
+// 分隔符后的注释可能挂在下一个成员上，按源码位置而不是 comments 的宿主输出。
+function memberLines(node: t.StructDefinition | t.EnumDefinition, lines: string[], source?: string): string[] {
+    const members = node.type === t.SyntaxType.StructDefinition ? node.fields : node.members
+    const result: string[] = []
+    let lastLine = 0
+    function addComment(line: number, text: string) {
+        if (line === lastLine) {
+            result[result.length - 1] = result[result.length - 1].replace(/\s+$/, "") + " " + text
+        } else {
+            result.push("    " + text)
+        }
+    }
+
+    const comments: t.Comment[] = []
+    members.forEach(member => comments.push(...member.comments))
+    comments.sort((a, b) => a.loc.start.index - b.loc.start.index)
+    let next = 0
+    function emitBefore(index: number) {
+        while (next < comments.length && comments[next].loc.start.index < index) {
+            const { loc, value } = comments[next++]
+            const text = source ? source.slice(loc.start.index, loc.end.index).trim() : "// " + value
+            addComment(loc.start.line, text)
+        }
+    }
+    members.forEach((member, i) => {
+        emitBefore(member.loc.start.index)
+        result.push(lines[i])
+        lastLine = member.loc.end.line
+    })
+    emitBefore(node.loc.end.index)
+
+    // 末项分隔符到右花括号之间的注释可能完全不在 AST 中。仅补读尚未输出的尾段。
+    const last = members[members.length - 1]
+    if (source && last) {
+        let end = last.loc.end
+        if (last.annotations && last.annotations.loc.end.index > end.index) end = last.annotations.loc.end
+        const tailComment = comments[comments.length - 1]
+        if (tailComment && tailComment.loc.end.index > end.index) end = tailComment.loc.end
+        const tail = source.slice(end.index, node.loc.end.index - 1).replace(/^[ \t]*[,;]/, "")
+        tail.split(/\r?\n/).forEach((line, i) => {
+            if (line.trim()) addComment(end.line + i, line.trim())
+        })
+    }
+    return result
+}
+
+export function enumHandler(en: t.EnumDefinition, source?: string): string[] {
     let enArr: string[] = new Array()
     // 评论处理
     en.comments.forEach(item => enArr.push("// " + item.value))
@@ -53,23 +99,13 @@ export function enumHandler(en: t.EnumDefinition): string[] {
     })
 
 
-    en.members.forEach(item => {
-        let fieldValue = {
-            nameValue: "",
-            value: "",
-            comment: "",
-        }
-        if (item.name != undefined) {
-            fieldValue.nameValue = utils.strFill(item.name.value, lenObj.nameLen)
-        }
-        if (item.initializer != undefined) {
-            fieldValue.value = utils.strFill(item.initializer?.value.value + "", lenObj.valueLen)
-        }
-        if (item.comments.length > 0) {
-            fieldValue.comment = "// " + item.comments[0].value
-        }
-        enArr.push("    " + fieldValue.nameValue + " = " + fieldValue.value + " " + fieldValue.comment)
+    const lines = en.members.map(item => {
+        if (!item.initializer) return "    " + item.name.value
+        const memberName = utils.strFill(item.name.value, lenObj.nameLen)
+        const value = utils.strFill(item.initializer.value.value, lenObj.valueLen)
+        return "    " + memberName + " = " + value + " "
     })
+    enArr.push(...memberLines(en, lines, source))
     enArr.push("}")
 
     return enArr
@@ -77,7 +113,7 @@ export function enumHandler(en: t.EnumDefinition): string[] {
 
 
 // 单个结构体处理
-export function StructHandler(thriftStruct: t.StructDefinition): string[] {
+export function StructHandler(thriftStruct: t.StructDefinition, source?: string): string[] {
     let contentArr: string[] = new Array()
     //  1: required i64 submit_id,  // 提交id
     //  1  2        3   4           5
@@ -117,13 +153,12 @@ export function StructHandler(thriftStruct: t.StructDefinition): string[] {
     }
     contentArr.push("struct " + thriftStruct.name.value + " {")
     // 字段处理
-    thriftStruct.fields.forEach(field => {
+    const lines = thriftStruct.fields.map(field => {
         let fieldValue = {
             numberValue: "",
             optionValue: "",
             typeValue: "",
             namevalue: "",
-            commentValue: "",
         }
 
         if (field.fieldID != undefined) {
@@ -142,11 +177,9 @@ export function StructHandler(thriftStruct: t.StructDefinition): string[] {
         if (field.name != undefined) {
             fieldValue.namevalue = utils.strFill(field.name.value, lenObj.fieldNameLen + 2);
         }
-        if (field.comments.length > 0) {
-            fieldValue.commentValue = "// " + field.comments[0].value
-        }
-        contentArr.push(fieldValue.numberValue + fieldValue.optionValue + fieldValue.typeValue + fieldValue.namevalue + ";" + fieldValue.commentValue)
+        return fieldValue.numberValue + fieldValue.optionValue + fieldValue.typeValue + fieldValue.namevalue + ";"
     })
+    contentArr.push(...memberLines(thriftStruct, lines, source))
     contentArr.push("}")
     contentArr.push("")
     return contentArr
